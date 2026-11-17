@@ -43,11 +43,6 @@ data:
         timeout: 5s
         send_batch_size: 1000
       cumulativetodelta:
-      resource:
-        attributes:
-          - key: dash0.dataset
-            value: default
-            action: upsert
       k8sattributes:
         auth_type: "serviceAccount"
         passthrough: false
@@ -96,7 +91,7 @@ data:
 
     exporters:
       otlphttp/dynatrace:
-        endpoint: https://nxy41179.live.dynatrace.com/api/v2/otlp
+        endpoint: https://${env:DT_ENVIRONMENT_ID}.live.dynatrace.com/api/v2/otlp
         headers:
           Authorization: "Api-Token ${env:DT_API_TOKEN}"
         retry_on_failure:
@@ -160,23 +155,23 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [k8sattributes, batch, resource]
+          processors: [k8sattributes, batch]
           exporters: [otlphttp/dynatrace, otlp/jaeger, spanmetrics, debug]
         metrics:
           receivers: [otlp, spanmetrics]
-          processors: [k8sattributes, cumulativetodelta, batch, resource]
+          processors: [k8sattributes, cumulativetodelta, batch]
           exporters: [otlphttp/dynatrace, otlphttp/prometheus, debug]
         logs:
           receivers: [otlp]
-          processors: [k8sattributes, batch, resource]
+          processors: [k8sattributes, batch]
           exporters: [otlphttp/dynatrace, opensearch, debug]
         # Kafka cluster metrics (brokers, topics, partitions, consumer groups)
         metrics/kafka:
           receivers: [kafkametrics]
-          processors: [cumulativetodelta, batch, resource]
+          processors: [cumulativetodelta, batch]
           exporters: [otlphttp/dynatrace, otlphttp/prometheus, debug]
         # Kafka order messages consumed as logs
         logs/kafka:
           receivers: [kafka/orders]
-          processors: [batch, resource]
+          processors: [batch]
           exporters: [otlphttp/dynatrace, debug]
