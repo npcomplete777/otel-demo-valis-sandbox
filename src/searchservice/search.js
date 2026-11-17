@@ -1,6 +1,6 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
-const { trace, SpanStatusCode } = require('@opentelemetry/api');
+const { trace, SpanKind, SpanStatusCode } = require('@opentelemetry/api');
 const grpc = require('@grpc/grpc-js');
 const protoLoader = require('@grpc/proto-loader');
 const { OpenFeature } = require('@openfeature/server-sdk');
@@ -215,6 +215,81 @@ async function rankResults(products, tokens, maxResults, parentSpan) {
   });
 }
 
+const STRAGGLER_DELAY_MS = { low: 180, med: 450, high: 1100 };
+
+async function resolveFlagLevel(flagName) {
+  const client = OpenFeature.getClient();
+  const raw = String(await client.getStringValue(flagName, '')).trim().toLowerCase();
+  if (raw === 'low' || raw === 'med' || raw === 'high') {
+    return raw;
+  }
+  if (raw === 'on' || raw === 'true' || raw === '1') {
+    return 'med';
+  }
+  if (raw === 'off' || raw === 'false' || raw === '0') {
+    return 'off';
+  }
+  const b = await client.getBooleanValue(flagName, false);
+  return b ? 'med' : 'off';
+}
+
+/**
+ * v5.0 Basis e2 (Tail Straggler, Anchor 2B Node.js):
+ * Scatter-gather Promise.all over 5 concurrent shards with 1 skewed straggler shard
+ * (overlap_ratio > 0.70, N = 5 >= 4, Z_MAD > 4.0).
+ */
+async function fetchProductsTailStraggler(tokens, stragglerLevel) {
+  const skewMs = STRAGGLER_DELAY_MS[stragglerLevel] || 450;
+  const numShards = 5;
+  const stragglerIdx = numShards - 1;
+
+  return tracer.startActiveSpan('search.scatter_gather_shards', async (parentSpan) => {
+    try {
+      parentSpan.setAttribute('app.search.fetch_mode', 'shard_tail_straggler');
+      parentSpan.setAttribute('app.search.shard_count', numShards);
+      parentSpan.setAttribute('app.search.straggler_level', stragglerLevel);
+      parentSpan.setAttribute('app.search.straggler_skew_ms', skewMs);
+
+      const shardPromises = Array.from({ length: numShards }, (_, shardIdx) =>
+        tracer.startActiveSpan(
+          'search.shard_query',
+          { kind: SpanKind.CLIENT },
+          async (shardSpan) => {
+            try {
+              const isStraggler = shardIdx === stragglerIdx;
+              const shardDelay = isStraggler ? skewMs : 6 + (shardIdx % 3) * 2;
+              shardSpan.setAttribute('app.search.shard_id', shardIdx);
+              shardSpan.setAttribute('app.search.is_straggler', isStraggler);
+              shardSpan.setAttribute('app.search.shard_delay_ms', shardDelay);
+              await sleep(shardDelay);
+              if (shardIdx === 0) {
+                return await new Promise((resolve, reject) => {
+                  productCatalogClient.ListProducts({}, (err, response) => {
+                    if (err) reject(err);
+                    else resolve(response.products || []);
+                  });
+                });
+              }
+              return [];
+            } finally {
+              shardSpan.end();
+            }
+          }
+        )
+      );
+
+      const shardResults = await Promise.all(shardPromises);
+      parentSpan.end();
+      return shardResults[0] || [];
+    } catch (err) {
+      parentSpan.recordException(err);
+      parentSpan.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+      parentSpan.end();
+      throw err;
+    }
+  });
+}
+
 /**
  * Main search function
  */
@@ -226,10 +301,15 @@ module.exports.searchProducts = async (request) => {
     // Initialize feature flag provider
     await OpenFeature.setProviderAndWait(flagProvider);
 
-    // Check if sync-over-async mode is enabled
+    let stragglerLevel = await resolveFlagLevel('searchShardTailStraggler');
+    if (stragglerLevel === 'off') {
+      stragglerLevel = await resolveFlagLevel('compoundSilentPartialDegradation');
+    }
     const syncOverAsyncEnabled = await OpenFeature.getClient().getBooleanValue('searchServiceSyncOverAsync', false);
 
-    const mode = syncOverAsyncEnabled ? 'sync_over_async' : 'normal';
+    const mode = stragglerLevel !== 'off'
+      ? `tail_straggler_${stragglerLevel}`
+      : (syncOverAsyncEnabled ? 'sync_over_async' : 'normal');
     span.setAttribute('app.search.mode', mode);
     span.setAttribute('app.search.query', request.query);
 
@@ -242,8 +322,8 @@ module.exports.searchProducts = async (request) => {
     // Step 1: Parse query
     const tokens = await parseQuery(request.query, span);
 
-    // Step 2: Check cache
-    const cached = await checkCache(tokens, span);
+    // Step 2: Check cache (bypassed during tail straggler experiment to exercise scatter-gather)
+    const cached = stragglerLevel === 'off' ? await checkCache(tokens, span) : null;
 
     let products;
     if (cached) {
@@ -251,11 +331,11 @@ module.exports.searchProducts = async (request) => {
       span.setAttribute('app.search.cache_used', true);
     } else {
       // Step 3: Fetch products (mode-dependent)
-      if (syncOverAsyncEnabled) {
-        // LOLLIPOP MODE: Blocking fetch
+      if (stragglerLevel !== 'off') {
+        products = await fetchProductsTailStraggler(tokens, stragglerLevel);
+      } else if (syncOverAsyncEnabled) {
         products = await fetchProductsBlocking(tokens, span);
       } else {
-        // NORMAL MODE: Async fetch
         products = await fetchProductsAsync(tokens, span);
       }
       span.setAttribute('app.search.cache_used', false);

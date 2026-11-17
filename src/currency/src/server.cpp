@@ -1,9 +1,11 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <math.h>
+#include <thread>
 #include <demo.grpc.pb.h>
 #include <grpc/health/v1/health.grpc.pb.h>
 
@@ -204,6 +206,15 @@ class CurrencyService final : public oteldemo::CurrencyService::Service
 
       span->SetAttribute("app.currency.conversion.from", from_code);
       span->SetAttribute("app.currency.conversion.to", to_code);
+
+      if (const char* noise_env = std::getenv("BYSTANDER_CURRENCY_NOISE_LEVEL")) {
+        std::string noise_lvl(noise_env);
+        int delay_ms = (noise_lvl == "low") ? 30 : ((noise_lvl == "high") ? 120 : ((noise_lvl == "med") ? 65 : 0));
+        if (delay_ms > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+          span->SetAttribute("app.bystander.currency_noise_level", noise_lvl);
+        }
+      }
 
       CurrencyCounter(to_code);
 

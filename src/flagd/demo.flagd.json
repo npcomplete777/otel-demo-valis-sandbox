@@ -1,53 +1,428 @@
 {
   "$schema": "https://flagd.dev/schema/v0/flags.json",
   "flags": {
-    "llmInaccurateResponse": {
-      "defaultVariant": "off",
-      "description": "LLM returns an inaccurate product summary for product ID L9ECAV7KIM",
-      "state": "ENABLED",
-      "variants": {
-        "off": false,
-        "on": true
-      }
-    },
-    "llmRateLimitError": {
-      "defaultVariant": "off",
-      "description": "LLM intermittently returns a rate limit error",
-      "state": "ENABLED",
-      "variants": {
-        "off": false,
-        "on": true
-      }
-    },
-    "productCatalogFailure": {
-      "description": "Fail product catalog service on a specific product",
-      "state": "ENABLED",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "defaultVariant": "off"
-    },
-    "recommendationCacheFailure": {
-      "description": "Fail recommendation service cache",
-      "state": "ENABLED",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "defaultVariant": "off"
-    },
     "recommendationServiceNPlusOne": {
-      "description": "Inject N+1 anti-pattern in recommendation service - fetch products individually instead of batch",
+      "description": "v5.0 Basis e1 (Comb / Serial Addition, Anchor 1A Python): sequential GetProduct N+1 loop in recommendation service (N in {12, 24, 40})",
       "state": "ENABLED",
       "variants": {
-        "on": true,
-        "off": false
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "reviewServiceNPlusOne": {
+      "description": "v5.0 Basis e1 (Comb / Serial Addition, Anchor 1A Python): sequential profile/product N+1 lookups in reviewservice (N in {12, 24, 40})",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "llmRecursiveToolComb": {
+      "description": "v5.0 Basis e1 (Comb / Serial Addition, Anchor 1B Python): sequential retrieval/tool call loop in llm service (N in {8, 16, 28})",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "adSerialLookupComb": {
+      "description": "v5.0 Basis e1 (Comb / Serial Addition, Anchor 1B Java): sequential category/contextual ad lookups in AdService (N in {12, 24, 40})",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "checkoutParallelStraggler": {
+      "description": "v5.0 Basis e2 (Tail Straggler / Parallel Barrier Skew, Anchor 2A Go): >=4 concurrent checkout shard goroutines with 1 skewed straggler (+180/+450/+1100 ms)",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "searchShardTailStraggler": {
+      "description": "v5.0 Basis e2 (Tail Straggler / Parallel Barrier Skew, Anchor 2B Node.js): Promise.all scatter-gather across 5 shards with 1 skewed straggler (+180/+450/+1100 ms)",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "pricingShardTailStraggler": {
+      "description": "v5.0 Basis e2 (Tail Straggler / Parallel Barrier Skew, Anchor 2B Go): concurrent bulk price scatter-gather with 1 skewed straggler shard (+180/+450/+1100 ms)",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "cartHollowLockStall": {
+      "description": "v5.0 Basis e3 (Hollow Span / Exclusive Uncovered Stall, Anchor 3A C#): intra-span lock/spin contention stall (150/400/900 ms) with zero child spans in gap",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "fraudHollowGcPause": {
+      "description": "v5.0 Basis e3 (Hollow Span / Exclusive Uncovered Stall, Anchor 3B Kotlin): JVM consumer pause stall (150/400/900 ms) with zero child spans in gap",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
       },
       "defaultVariant": "off"
     },
     "adManualGc": {
-      "description": "Triggers full manual garbage collections in the ad service",
+      "description": "v5.0 Basis e3 (Hollow Span / Pod-Wide STW GC Pause, Anchor 3B Java): triggers manual STW garbage collection / synchronized heap pause (150/400/900 ms) in AdService",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "userServicePoolExhaustion": {
+      "description": "v5.0 Basis e4 (Hourglass / Ingress Pool Serialization, Anchor 4A C#): constrains user service connection pool semaphore width to {4, 2, 1}",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "accountingPoolExhaustion": {
+      "description": "v5.0 Basis e4 (Hourglass / Ingress Pool Serialization, Anchor 4A C#): constrains accounting DB persistence semaphore width to {4, 2, 1}",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "productCatalogPoolExhaustion": {
+      "description": "v5.0 Basis e4 (Hourglass / Ingress Pool Serialization, Anchor 4B Go): constrains product-catalog worker/DB pool semaphore width to {4, 2, 1}",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "shippingEgressBlackhole": {
+      "description": "v5.0 Basis e5 (Blackhole / Flow Severance, Anchor 5A Go->Rust): drops checkout->shipping egress before downstream server span creation with upstream DEADLINE_EXCEEDED",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "notificationBlackholeSeverance": {
+      "description": "v5.0 Basis e5 (Blackhole / Flow Severance, Anchor 5B Go->Python): severs order->notificationservice call before server span creation with upstream DEADLINE_EXCEEDED",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "notificationServiceFireAndForget": {
+      "description": "v5.0 Basis e6a (Detached Child / Async Outliving Parent, Python): unawaited daemon notification threads outliving parent SERVER span by 500/900/1500 ms",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "checkoutDetachedAsync": {
+      "description": "v5.0 Basis e6a (Detached Child / Async Outliving Parent, Go): unawaited post-order background goroutine outliving PlaceOrder SERVER span by 500/900/1500 ms while holding lock",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "orderStripTraceparent": {
+      "description": "v5.0 Basis e6b (Orphan Root Burst / Context Fracture, Go): strips incoming W3C traceparent context in order service so downstream spans emit parent_span_id == ''",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "accountingKafkaOrphanRoot": {
+      "description": "v5.0 Basis e6b (Orphan Root Burst / Context Fracture, C#): strips W3C traceparent header in accounting Kafka consumer producing orphan root spans",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "productCatalogFailure": {
+      "description": "v5.0 Basis e7 (Polarity Split, Anchor 7A Go): child GetProduct emits STATUS_CODE_ERROR + SpanEvents exception while upstream recommendation/frontend returns 200 OK fallback",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "recommendationPolarityMask": {
+      "description": "v5.0 Basis e7 (Polarity Split Caller Mask, Python): forces recommendation service to swallow downstream catalog errors behind a 200 OK cached fallback",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "llmInaccurateResponse": {
+      "description": "v5.0 Basis e7 (Polarity Split, Anchor 7B Python): LLM emits child validation STATUS_CODE_ERROR + SpanEvents while caller returns 200 OK fallback summary",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "llmRateLimitError": {
+      "description": "v5.0 Basis e7 (Polarity Split, Anchor 7B Python): LLM intermittently emits 429 rate-limit STATUS_CODE_ERROR + SpanEvents while upstream returns 200 OK fallback",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "inventoryServiceRetryStorm": {
+      "description": "v5.0 Staircase / Retry Amplification (Java): optimistic locking conflicts with exponential backoff in inventory service ({3, 5, 7} attempts)",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "compoundCacheStampede": {
+      "description": "v5.0 Two-Ray Compound Preset C1 (e1 Comb + e4 Hourglass): cache stampede N+1 fan-out exhausting downstream catalog/cart connection pool",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "compoundMetastableRetryStorm": {
+      "description": "v5.0 Two-Ray Compound Preset C2 (e3 Hollow GC Stall + e7 Polarity Retry): JVM STW GC pause triggering upstream timeout retries and masked fallbacks",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "compoundSilentPartialDegradation": {
+      "description": "v5.0 Two-Ray Compound Preset C3 (e2 Tail Straggler + e6a Detached Child): scatter-gather shard straggler paired with unawaited async notification drops",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "bystanderEmailJitter": {
+      "description": "v5.0 Disjoint Bystander Confounder (Ruby email): non-causal SMTP template latency jitter and benign warning logs",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "bystanderCurrencyNoise": {
+      "description": "v5.0 Disjoint Bystander Confounder (C++ currency): non-causal FX table refresh jitter",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "bystanderQuoteSpike": {
+      "description": "v5.0 Disjoint Bystander Confounder (PHP quote): non-causal shipping quote rounding latency spike",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "bystanderImageSlowdown": {
+      "description": "v5.0 Disjoint Bystander Confounder (Nginx image-provider): non-causal static asset delivery jitter",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "oodSyncDiamond": {
+      "description": "v5.0 Strictly Held-Out OOD Preset 1 (0% Train, e1 + e2): checkout + pricing redundantly calling currency/user in a single trace_id diamond",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "oodCascadingPoolLock": {
+      "description": "v5.0 Strictly Held-Out OOD Preset 2 (0% Train, e4 -> e4): user service pool exhaustion starving upstream order worker pool",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "oodLlmRecursiveMasked": {
+      "description": "v5.0 Strictly Held-Out OOD Preset 3 (0% Train, e1 + e7): runaway LLM recursive tool comb swallowed behind 200 OK fallback summary",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "oodThreeHopChain": {
+      "description": "v5.0 Strictly Held-Out OOD Preset 4 (0% Train): order (Go) -> inventory (Java) retry amplification -> product-catalog (Go) pool lock",
+      "state": "ENABLED",
+      "variants": {
+        "off": "off",
+        "low": "low",
+        "med": "med",
+        "high": "high",
+        "on": "med"
+      },
+      "defaultVariant": "off"
+    },
+    "recommendationCacheFailure": {
+      "description": "Legacy: Fail recommendation service cache",
       "state": "ENABLED",
       "variants": {
         "on": true,
@@ -56,7 +431,7 @@
       "defaultVariant": "off"
     },
     "adHighCpu": {
-      "description": "Triggers high cpu load in the ad service",
+      "description": "Legacy: Triggers high cpu load in the ad service",
       "state": "ENABLED",
       "variants": {
         "on": true,
@@ -65,7 +440,7 @@
       "defaultVariant": "off"
     },
     "adFailure": {
-      "description": "Fail ad service",
+      "description": "Legacy: Fail ad service",
       "state": "ENABLED",
       "variants": {
         "on": true,
@@ -74,7 +449,7 @@
       "defaultVariant": "off"
     },
     "kafkaQueueProblems": {
-      "description": "Overloads Kafka queue while simultaneously introducing a consumer side delay leading to a lag spike",
+      "description": "Legacy: Overloads Kafka queue while simultaneously introducing a consumer side delay leading to a lag spike",
       "state": "ENABLED",
       "variants": {
         "on": 100,
@@ -83,7 +458,7 @@
       "defaultVariant": "off"
     },
     "cartFailure": {
-      "description": "Fail cart service",
+      "description": "Legacy: Fail cart service",
       "state": "ENABLED",
       "variants": {
         "on": true,
@@ -92,7 +467,7 @@
       "defaultVariant": "off"
     },
     "paymentFailure": {
-      "description": "Fail payment service charge requests n%",
+      "description": "Legacy: Fail payment service charge requests n%",
       "state": "ENABLED",
       "variants": {
         "100%": 1,
@@ -106,7 +481,7 @@
       "defaultVariant": "off"
     },
     "paymentUnreachable": {
-      "description": "Payment service is unavailable",
+      "description": "Legacy: Payment service is unavailable",
       "state": "ENABLED",
       "variants": {
         "on": true,
@@ -115,7 +490,7 @@
       "defaultVariant": "off"
     },
     "loadGeneratorFloodHomepage": {
-      "description": "Flood the frontend with a large amount of requests.",
+      "description": "Legacy: Flood the frontend with a large amount of requests.",
       "state": "ENABLED",
       "variants": {
         "on": 100,
@@ -124,7 +499,7 @@
       "defaultVariant": "off"
     },
     "imageSlowLoad": {
-      "description": "slow loading images in the frontend",
+      "description": "Legacy Bystander: slow loading images in the frontend",
       "state": "ENABLED",
       "variants": {
         "10sec": 10000,
@@ -134,17 +509,16 @@
       "defaultVariant": "off"
     },
     "failedReadinessProbe": {
-      "description": "readiness probe failure for cart service",
+      "description": "Legacy: readiness probe failure for cart service",
       "state": "ENABLED",
       "variants": {
         "on": true,
         "off": false
       },
       "defaultVariant": "off"
-
     },
     "emailMemoryLeak": {
-      "description": "Memory leak in the email service.",
+      "description": "Legacy Bystander: Memory leak in the email service.",
       "state": "ENABLED",
       "variants": {
         "off": 0,
@@ -156,35 +530,8 @@
       },
       "defaultVariant": "off"
     },
-    "inventoryServiceRetryStorm": {
-      "description": "Inventory service retry storm - simulates optimistic locking conflicts with exponential backoff (staircase geometry)",
-      "state": "ENABLED",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "defaultVariant": "off"
-    },
-    "reviewServiceNPlusOne": {
-      "description": "Review service N+1 anti-pattern - fetches user profiles individually instead of batch (Comb geometry)",
-      "state": "ENABLED",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "defaultVariant": "off"
-    },
-    "notificationServiceFireAndForget": {
-      "description": "Notification service fire-and-forget anti-pattern - dispatches notifications asynchronously without awaiting completion (Ghost geometry)",
-      "state": "ENABLED",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "defaultVariant": "off"
-    },
     "searchServiceSyncOverAsync": {
-      "description": "DISABLED: Sync-over-async anti-pattern removed. busyWait() eliminated from search.js. See commit for VALIS detection details.",
+      "description": "DISABLED: Sync-over-async anti-pattern removed. Replaced by searchShardTailStraggler.",
       "state": "DISABLED",
       "variants": {
         "on": false,
@@ -192,17 +539,8 @@
       },
       "defaultVariant": "off"
     },
-    "userServicePoolExhaustion": {
-      "description": "User service connection pool exhaustion anti-pattern - constrained pool creates bimodal latency distribution (Hourglass geometry)",
-      "state": "ENABLED",
-      "variants": {
-        "on": true,
-        "off": false
-      },
-      "defaultVariant": "off"
-    },
     "orderServiceCascadingFailure": {
-      "description": "Inject cascading failure anti-pattern in order service - continue orchestration after payment failure",
+      "description": "Legacy: Inject cascading failure anti-pattern in order service",
       "state": "ENABLED",
       "variants": {
         "on": true,
@@ -211,7 +549,7 @@
       "defaultVariant": "off"
     },
     "pricingServiceUnboundedFanOut": {
-      "description": "Inject unbounded concurrency anti-pattern in pricing service - spawn unlimited goroutines for bulk price requests",
+      "description": "Legacy: Inject unbounded concurrency anti-pattern in pricing service",
       "state": "ENABLED",
       "variants": {
         "on": true,

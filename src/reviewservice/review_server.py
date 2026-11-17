@@ -157,14 +157,16 @@ class ReviewService(demo_pb2_grpc.ReviewServiceServicer):
 
         span.set_attribute("app.review.count", len(limited_reviews))
 
-        # Check feature flag for N+1 pattern
-        if check_feature_flag("reviewServiceNPlusOne"):
+        # Check 4-level feature flag for v5.0 Basis e1 Comb pattern (N in {12, 24, 40})
+        comb_level = get_flag_level("reviewServiceNPlusOne")
+        if comb_level != "off":
             span.set_attribute("app.review.mode", "n_plus_one")
-            logger.info(f"GetProductReviews: N+1 mode enabled, fetching {len(limited_reviews)} user profiles individually")
-            return self._get_reviews_n_plus_one(request, limited_reviews, span)
+            span.set_attribute("app.review.comb_level", comb_level)
+            logger.info(f"GetProductReviews: N+1 mode ({comb_level}), sequential profile lookups active")
+            return self._get_reviews_n_plus_one(request, limited_reviews, span, comb_level)
         else:
             span.set_attribute("app.review.mode", "normal")
-            logger.info(f"GetProductReviews: normal mode (efficient)")
+            logger.info("GetProductReviews: normal mode (efficient)")
             return self._get_reviews_normal(request, limited_reviews)
 
     def _get_reviews_normal(self, request, product_reviews):
@@ -194,23 +196,23 @@ class ReviewService(demo_pb2_grpc.ReviewServiceServicer):
 
         return response
 
-    def _get_reviews_n_plus_one(self, request, product_reviews, parent_span):
-        """N+1 mode - fetch product catalog for each review to simulate user profile lookup"""
+    def _get_reviews_n_plus_one(self, request, product_reviews, parent_span, comb_level="med"):
+        """N+1 mode - sequential N in {12, 24, 40} CLIENT calls (Comb geometry, overlap_ratio < 0.05)"""
         response = demo_pb2.ListProductReviewsResponse()
+        comb_counts = {"low": 12, "med": 24, "high": 40}
+        target_calls = comb_counts.get(comb_level, 24)
+        parent_span.set_attribute("app.review.comb_calls", target_calls)
 
-        for idx, review_data in enumerate(product_reviews):
-            # Simulate fetching user profile by calling GetProduct
-            # This creates the N+1 "Comb" pattern
-            # In a real scenario, this would be GetUserProfile, but we use GetProduct
-            # as a stand-in since we don't have a user service
+        seed_items = product_reviews if product_reviews else [{"product_id": request.product_id or "OLJCESPC7Z"}]
+        for call_idx in range(target_calls):
+            pid = seed_items[call_idx % len(seed_items)]["product_id"]
             try:
-                # The gRPC call will be auto-instrumented by opentelemetry-instrument
-                # so we don't need to create manual child spans
-                product_request = demo_pb2.GetProductRequest(id=review_data["product_id"])
+                product_request = demo_pb2.GetProductRequest(id=pid)
                 product_catalog_stub.GetProduct(product_request)
-                logger.debug(f"N+1: fetched 'user profile' (product) for review {idx}")
             except grpc.RpcError as e:
-                logger.error(f"N+1: failed to fetch product for review {idx}: {e}")
+                logger.error(f"N+1: failed to fetch product for sequential lookup {call_idx}: {e}")
+
+        for review_data in product_reviews:
 
             # Add the review to response
             review = demo_pb2.ReviewItem()
@@ -272,10 +274,21 @@ def must_map_env(key: str):
     return value
 
 
+def get_flag_level(flag_name: str) -> str:
+    client = api.get_client()
+    raw = str(client.get_string_value(flag_name, "")).strip().lower()
+    if raw in ("low", "med", "high"):
+        return raw
+    if raw in ("on", "true", "1"):
+        return "med"
+    if raw in ("off", "false", "0"):
+        return "off"
+    return "med" if client.get_boolean_value(flag_name, False) else "off"
+
+
 def check_feature_flag(flag_name: str):
     """Check if a feature flag is enabled"""
-    client = api.get_client()
-    return client.get_boolean_value(flag_name, False)
+    return get_flag_level(flag_name) != "off"
 
 
 if __name__ == "__main__":

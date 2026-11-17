@@ -36,6 +36,23 @@ public class GarbageCollectionTrigger {
         maxObjects = 500000;
     }
 
+    private static final Object POD_STW_LOCK = new Object();
+
+    /**
+     * Executes a synchronized pod-wide STW pause (150/400/900 ms) with zero child spans in the gap (v5.0 Basis e3).
+     */
+    public void doExecuteLevel(String level) {
+        long pauseMs = "low".equals(level) ? 150L : ("high".equals(level) ? 900L : 400L);
+        synchronized (POD_STW_LOCK) {
+            System.gc();
+            try {
+                TimeUnit.MILLISECONDS.sleep(pauseMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     /**
      * Triggers manual garbage collection at specified intervals and measures the impact on performance.
     * It creates Entry objects to fill up memory and initiates garbage collection.

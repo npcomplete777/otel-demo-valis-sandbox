@@ -12,12 +12,13 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
+	otelhooks "github.com/open-feature/go-sdk-contrib/hooks/open-telemetry/pkg"
 	flagd "github.com/open-feature/go-sdk-contrib/providers/flagd/pkg"
 	"github.com/open-feature/go-sdk/openfeature"
-	otelhooks "github.com/open-feature/go-sdk-contrib/hooks/open-telemetry/pkg"
 
 	pb "github.com/open-telemetry/opentelemetry-demo/src/pricing/genproto/oteldemo"
 
@@ -209,7 +210,17 @@ func (s *pricingServer) GetBulkPrices(ctx context.Context, req *pb.GetBulkPrices
 		slog.String("currency", req.CurrencyCode),
 	)
 
-	// Check if unbounded fan-out mode is enabled
+	// Check v5.0 Basis e2 (pricingShardTailStraggler), held-out oodSyncDiamond, or legacy pricingServiceUnboundedFanOut
+	stragglerLevel := s.getFlagLevel(ctx, "pricingShardTailStraggler")
+	oodDiamondLevel := s.getFlagLevel(ctx, "oodSyncDiamond")
+	if stragglerLevel != "off" || oodDiamondLevel != "off" {
+		activeLevel := stragglerLevel
+		if activeLevel == "off" {
+			activeLevel = oodDiamondLevel
+		}
+		return s.getBulkPricesTailStraggler(ctx, req, activeLevel, oodDiamondLevel != "off")
+	}
+
 	client := openfeature.NewClient("pricing")
 	unboundedFanOut, _ := client.BooleanValue(ctx, "pricingServiceUnboundedFanOut", false, openfeature.EvaluationContext{})
 
@@ -218,6 +229,106 @@ func (s *pricingServer) GetBulkPrices(ctx context.Context, req *pb.GetBulkPrices
 	}
 
 	return s.getBulkPricesBounded(ctx, req)
+}
+
+func (s *pricingServer) getFlagLevel(ctx context.Context, flagName string) string {
+	client := openfeature.NewClient("pricing")
+	raw, err := client.StringValue(ctx, flagName, "", openfeature.EvaluationContext{})
+	if err == nil {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		switch norm {
+		case "low", "med", "high":
+			return norm
+		case "on", "true", "1":
+			return "med"
+		case "off", "false", "0":
+			return "off"
+		}
+	}
+	b, _ := client.BooleanValue(ctx, flagName, false, openfeature.EvaluationContext{})
+	if b {
+		return "med"
+	}
+	return "off"
+}
+
+// v5.0 Basis e2 (Tail Straggler, Anchor 2B Go): concurrent shard scatter-gather with 1 skewed straggler (+180/+450/+1100 ms)
+func (s *pricingServer) getBulkPricesTailStraggler(ctx context.Context, req *pb.GetBulkPricesRequest, level string, diamondMode bool) (*pb.GetBulkPricesResponse, error) {
+	skewMs := map[string]int{"low": 180, "med": 450, "high": 1100}[level]
+	if skewMs == 0 {
+		skewMs = 450
+	}
+	pids := req.ProductIds
+	if len(pids) < 5 {
+		pids = []string{"OLJCESPC7Z", "66VCHSJNUP", "1YMWWN1N4O", "L9ECAV7KIM", "2ZYFJ3GM2N"}
+	}
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(
+		attribute.String("app.pricing.mode", "shard_tail_straggler"),
+		attribute.String("app.pricing.straggler_level", level),
+		attribute.Int("app.pricing.straggler_skew_ms", skewMs),
+		attribute.Int("app.pricing.shard_count", len(pids)),
+	)
+
+	prices := make([]*pb.ProductPrice, len(pids))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	stragglerIdx := len(pids) - 1
+
+	for i, productID := range pids {
+		wg.Add(1)
+		go func(idx int, pid string) {
+			defer wg.Done()
+			isStraggler := idx == stragglerIdx
+			shardDelay := 8 + (idx%3)*2
+			if isStraggler {
+				shardDelay = skewMs
+			}
+			shardCtx, calcSpan := tracer.Start(ctx, "price.shard_calculate",
+				trace.WithSpanKind(trace.SpanKindClient),
+				trace.WithAttributes(
+					attribute.String("app.pricing.product_id", pid),
+					attribute.Int("app.pricing.shard_index", idx),
+					attribute.Bool("app.pricing.is_straggler", isStraggler),
+					attribute.Int("app.pricing.shard_delay_ms", shardDelay),
+				),
+			)
+			defer calcSpan.End()
+
+			basePrice, ok := basePrices[pid]
+			if !ok {
+				basePrice = &pb.Money{CurrencyCode: "USD", Units: 45, Nanos: 0}
+			}
+			finalPrice := basePrice
+			if (req.CurrencyCode != "USD" || diamondMode) && s.currencyClient != nil {
+				targetCur := req.CurrencyCode
+				if targetCur == "" {
+					targetCur = "EUR"
+				}
+				converted, err := s.currencyClient.Convert(shardCtx, &pb.CurrencyConversionRequest{
+					From:   basePrice,
+					ToCode: targetCur,
+				})
+				if err == nil {
+					finalPrice = converted
+				}
+			}
+			time.Sleep(time.Duration(shardDelay) * time.Millisecond)
+
+			mu.Lock()
+			prices[idx] = &pb.ProductPrice{
+				ProductId:       pid,
+				BasePrice:       finalPrice,
+				DiscountedPrice: finalPrice,
+				DiscountPercent: 0,
+				CurrencyCode:    finalPrice.CurrencyCode,
+			}
+			mu.Unlock()
+		}(i, productID)
+	}
+
+	wg.Wait()
+	return &pb.GetBulkPricesResponse{Prices: prices[:len(req.ProductIds)]}, nil
 }
 
 // Normal mode: Bounded concurrency using semaphore (max 3 concurrent)

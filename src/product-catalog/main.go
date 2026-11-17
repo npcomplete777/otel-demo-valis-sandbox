@@ -63,6 +63,11 @@ var (
 	initResourcesOnce sync.Once
 	db                *sql.DB
 	reg               metric.Registration
+	catalogPools      = map[int]chan struct{}{
+		4: make(chan struct{}, 4),
+		2: make(chan struct{}, 2),
+		1: make(chan struct{}, 1),
+	}
 )
 
 func init() {
@@ -435,12 +440,29 @@ func (p *productCatalog) GetProduct(ctx context.Context, req *pb.GetProductReque
 		attribute.String("app.product.id", req.Id),
 	)
 
-	// GetProduct will fail on a specific product when feature flag is enabled
+	// v5.0 Basis e4 (Hourglass, Anchor 4B Go): bound worker/DB pool semaphore width to {4, 2, 1}
+	poolLevel := p.getActivePoolLevel(ctx)
+	if poolLevel != "off" {
+		release, err := p.acquireCatalogPoolSlot(ctx, poolLevel)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(otelcodes.Error, err.Error())
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
+		}
+		defer release()
+	}
+
+	// v5.0 Basis e7 (Polarity Split, Anchor 7A Go): child span records STATUS_CODE_ERROR + SpanEvents exception
 	if p.checkProductFailure(ctx, req.Id) {
 		msg := "Error: Product Catalog Fail Feature Flag Enabled"
+		failErr := fmt.Errorf("%s (product_id=%s)", msg, req.Id)
+		span.RecordError(failErr)
 		span.SetStatus(otelcodes.Error, msg)
-		span.AddEvent(msg)
-		return nil, status.Errorf(codes.Internal, msg)
+		span.AddEvent(msg, trace.WithAttributes(
+			attribute.String("exception.type", "ProductCatalogSyntheticFault"),
+			attribute.String("exception.message", failErr.Error()),
+		))
+		return nil, status.Error(codes.Internal, msg)
 	}
 
 	found, err := getProductFromDB(ctx, req.Id)
@@ -448,7 +470,7 @@ func (p *productCatalog) GetProduct(ctx context.Context, req *pb.GetProductReque
 		msg := fmt.Sprintf("Product Not Found: %s", req.Id)
 		span.SetStatus(otelcodes.Error, msg)
 		span.AddEvent(msg)
-		return nil, status.Errorf(codes.NotFound, msg)
+		return nil, status.Error(codes.NotFound, msg)
 	}
 
 	span.AddEvent("Product Found")
@@ -482,14 +504,90 @@ func (p *productCatalog) SearchProducts(ctx context.Context, req *pb.SearchProdu
 	return &pb.SearchProductsResponse{Results: result}, nil
 }
 
+func (p *productCatalog) getFlagLevel(ctx context.Context, flagName string) string {
+	client := openfeature.NewClient("productCatalog")
+	raw, err := client.StringValue(ctx, flagName, "", openfeature.EvaluationContext{})
+	if err == nil {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		switch norm {
+		case "low", "med", "high":
+			return norm
+		case "on", "true", "1":
+			return "med"
+		case "off", "false", "0":
+			return "off"
+		}
+	}
+	b, _ := client.BooleanValue(ctx, flagName, false, openfeature.EvaluationContext{})
+	if b {
+		return "med"
+	}
+	return "off"
+}
+
+func (p *productCatalog) getActivePoolLevel(ctx context.Context) string {
+	for _, flag := range []string{"productCatalogPoolExhaustion", "compoundCacheStampede", "oodThreeHopChain"} {
+		if lvl := p.getFlagLevel(ctx, flag); lvl != "off" {
+			return lvl
+		}
+	}
+	return "off"
+}
+
+func (p *productCatalog) acquireCatalogPoolSlot(ctx context.Context, level string) (func(), error) {
+	width := map[string]int{"low": 4, "med": 2, "high": 1}[level]
+	if width == 0 {
+		width = 2
+	}
+	holdMs := map[string]int{"low": 160, "med": 380, "high": 750}[level]
+	if holdMs == 0 {
+		holdMs = 380
+	}
+	semCh := catalogPools[width]
+	tracer := otel.Tracer("product-catalog")
+	_, waitSpan := tracer.Start(ctx, "catalog.pool_acquire",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.Int("app.pool.width", width),
+			attribute.String("app.pool.level", level),
+		),
+	)
+	waitStart := time.Now()
+	select {
+	case semCh <- struct{}{}:
+		waitMs := time.Since(waitStart).Milliseconds()
+		waitSpan.SetAttributes(
+			attribute.Int64("app.pool.wait_ms", waitMs),
+			attribute.String("app.pool.outcome", "acquired"),
+		)
+		waitSpan.End()
+		return func() {
+			time.Sleep(time.Duration(holdMs) * time.Millisecond)
+			<-semCh
+		}, nil
+	case <-time.After(4500 * time.Millisecond):
+		waitMs := time.Since(waitStart).Milliseconds()
+		waitSpan.SetAttributes(
+			attribute.Int64("app.pool.wait_ms", waitMs),
+			attribute.String("app.pool.outcome", "timeout"),
+		)
+		waitSpan.SetStatus(otelcodes.Error, "catalog worker pool semaphore timeout")
+		waitSpan.End()
+		return nil, fmt.Errorf("product-catalog worker pool width=%d exhausted after %dms", width, waitMs)
+	case <-ctx.Done():
+		waitSpan.SetStatus(otelcodes.Error, ctx.Err().Error())
+		waitSpan.End()
+		return nil, ctx.Err()
+	}
+}
+
 func (p *productCatalog) checkProductFailure(ctx context.Context, id string) bool {
-	if id != "OLJCESPC7Z" {
+	lvl := p.getFlagLevel(ctx, "productCatalogFailure")
+	if lvl == "off" {
 		return false
 	}
-
-	client := openfeature.NewClient("productCatalog")
-	failureEnabled, _ := client.BooleanValue(
-		ctx, "productCatalogFailure", false, openfeature.EvaluationContext{},
-	)
-	return failureEnabled
+	if lvl == "high" {
+		return true
+	}
+	return id == "OLJCESPC7Z"
 }

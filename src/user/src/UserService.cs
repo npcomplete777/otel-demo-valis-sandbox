@@ -21,8 +21,13 @@ public class UserService : Oteldemo.UserService.UserServiceBase
     private readonly IFeatureClient _featureClient;
     private readonly ActivitySource _activitySource;
 
-    // Simulated connection pool with max 3 connections
-    private static readonly SemaphoreSlim _connectionPool = new(3, 3);
+    // v5.0 Basis e4 (Hourglass, Anchor 4A C#): dynamic connection pool semaphore widths {4, 2, 1}
+    private static readonly Dictionary<int, SemaphoreSlim> _connectionPools = new()
+    {
+        { 4, new SemaphoreSlim(4, 4) },
+        { 2, new SemaphoreSlim(2, 2) },
+        { 1, new SemaphoreSlim(1, 1) },
+    };
 
     // In-memory user database
     private static readonly Dictionary<string, UserProfile> _users = InitializeUsers();
@@ -66,6 +71,15 @@ public class UserService : Oteldemo.UserService.UserServiceBase
         return users;
     }
 
+    private async Task<string> ResolveFlagLevelAsync(string flagName)
+    {
+        var raw = (await _featureClient.GetStringValueAsync(flagName, "", context: null) ?? "").Trim().ToLowerInvariant();
+        if (raw == "low" || raw == "med" || raw == "high") return raw;
+        if (raw == "on" || raw == "true" || raw == "1") return "med";
+        if (raw == "off" || raw == "false" || raw == "0") return "off";
+        return await _featureClient.GetBooleanValueAsync(flagName, false, context: null) ? "med" : "off";
+    }
+
     public override async Task<GetUserProfileResponse> GetUserProfile(
         GetUserProfileRequest request, ServerCallContext context)
     {
@@ -73,20 +87,22 @@ public class UserService : Oteldemo.UserService.UserServiceBase
 
         try
         {
-            // Check if pool exhaustion mode is enabled
-            var poolExhaustionEnabled = await _featureClient.GetBooleanValueAsync(
-                "userServicePoolExhaustion", false, context: null);
+            var poolLevel = await ResolveFlagLevelAsync("userServicePoolExhaustion");
+            if (poolLevel == "off")
+            {
+                poolLevel = await ResolveFlagLevelAsync("oodCascadingPoolLock");
+            }
 
-            var mode = poolExhaustionEnabled ? "pool_exhaustion" : "normal";
+            var mode = poolLevel != "off" ? $"pool_exhaustion_{poolLevel}" : "normal";
             activity?.SetTag("app.pool.mode", mode);
             activity?.SetTag("app.user.id", request.UserId);
 
             _logger.LogInformation("GetUserProfile called for user {UserId}, mode: {Mode}",
                 request.UserId, mode);
 
-            if (poolExhaustionEnabled)
+            if (poolLevel != "off")
             {
-                return await GetUserProfileWithPoolExhaustion(request, activity);
+                return await GetUserProfileWithPoolExhaustion(request, activity, poolLevel);
             }
             else
             {
@@ -124,19 +140,23 @@ public class UserService : Oteldemo.UserService.UserServiceBase
     }
 
     private async Task<GetUserProfileResponse> GetUserProfileWithPoolExhaustion(
-        GetUserProfileRequest request, Activity? parentActivity)
+        GetUserProfileRequest request, Activity? parentActivity, string poolLevel)
     {
+        int poolWidth = poolLevel == "low" ? 4 : (poolLevel == "high" ? 1 : 2);
+        var sem = _connectionPools[poolWidth];
         var poolAcquireStart = Stopwatch.StartNew();
 
         // Create pool.acquire span
         using var poolActivity = _activitySource.StartActivity("pool.acquire", ActivityKind.Internal);
-        poolActivity?.SetTag("app.pool.max_size", 3);
-        poolActivity?.SetTag("app.pool.available", _connectionPool.CurrentCount);
+        poolActivity?.SetTag("app.pool.max_size", poolWidth);
+        poolActivity?.SetTag("app.pool.level", poolLevel);
+        poolActivity?.SetTag("app.pool.available", sem.CurrentCount);
 
-        parentActivity?.SetTag("app.pool.max_size", 3);
+        parentActivity?.SetTag("app.pool.max_size", poolWidth);
+        parentActivity?.SetTag("app.pool.level", poolLevel);
 
         // Try to acquire connection from pool with 5 second timeout
-        bool acquired = await _connectionPool.WaitAsync(TimeSpan.FromMilliseconds(5000));
+        bool acquired = await sem.WaitAsync(TimeSpan.FromMilliseconds(5000));
 
         poolAcquireStart.Stop();
         var waitMs = poolAcquireStart.ElapsedMilliseconds;
@@ -195,7 +215,7 @@ public class UserService : Oteldemo.UserService.UserServiceBase
         finally
         {
             // Release connection back to pool
-            _connectionPool.Release();
+            sem.Release();
             _logger.LogDebug("Connection released back to pool");
         }
     }

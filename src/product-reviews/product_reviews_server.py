@@ -185,18 +185,23 @@ def get_ai_assistant_response(request_product_id, question):
                 logger.info(f"Invoking mock LLM with model: astronomy-llm-rate-limit")
 
                 try:
-                    initial_response = client.chat.completions.create(
-                        model="astronomy-llm-rate-limit",
-                        messages=messages,
-                        tools=tools,
-                        tool_choice="auto"
-                    )
+                    with tracer.start_as_current_span("llm.chat_completion_rate_limited") as child_llm_span:
+                        try:
+                            initial_response = client.chat.completions.create(
+                                model="astronomy-llm-rate-limit",
+                                messages=messages,
+                                tools=tools,
+                                tool_choice="auto"
+                            )
+                        except Exception as inner_exc:
+                            child_llm_span.record_exception(inner_exc)
+                            child_llm_span.set_status(Status(StatusCode.ERROR, description=str(inner_exc)))
+                            raise
                 except Exception as e:
                     logger.error(f"Caught Exception: {e}")
-                    # Record the exception
-                    span.record_exception(e)
-                    # Set the span status to ERROR
-                    span.set_status(Status(StatusCode.ERROR, description=str(e)))
+                    # Record child exception while returning graceful 200/OK fallback (v5.0 Basis e7 Polarity Split)
+                    span.set_attribute("app.polarity.masked_llm_error", True)
+                    span.set_status(Status(StatusCode.OK))
                     ai_assistant_response.response = "The system is unable to process your response. Please try again later."
                     return ai_assistant_response
 
@@ -324,10 +329,19 @@ def must_map_env(key: str):
         raise Exception(f'{key} environment variable must be set')
     return value
 
-def check_feature_flag(flag_name: str):
-    # Initialize OpenFeature
+def get_flag_level(flag_name: str) -> str:
     client = api.get_client()
-    return client.get_boolean_value(flag_name, False)
+    raw = str(client.get_string_value(flag_name, "")).strip().lower()
+    if raw in ("low", "med", "high"):
+        return raw
+    if raw in ("on", "true", "1"):
+        return "med"
+    if raw in ("off", "false", "0"):
+        return "off"
+    return "med" if client.get_boolean_value(flag_name, False) else "off"
+
+def check_feature_flag(flag_name: str):
+    return get_flag_level(flag_name) != "off"
 
 if __name__ == "__main__":
     service_name = must_map_env('OTEL_SERVICE_NAME')

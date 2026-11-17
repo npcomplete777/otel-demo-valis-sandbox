@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -354,7 +355,7 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 
 	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(ctx, req.UserId, req.UserCurrency, req.Address)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, err.Error())
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	span.AddEvent("prepared")
 
@@ -429,8 +430,39 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		cs.sendToPostProcessor(ctx, orderResult)
 	}
 
+	// v5.0 Basis e6a (Detached Child, Go): background post-order goroutine outliving PlaceOrder SERVER span by 500-1500ms
+	if detachedLevel := cs.getFlagLevel(ctx, "checkoutDetachedAsync"); detachedLevel != "off" {
+		cs.spawnDetachedAuditChild(ctx, orderID.String(), detachedLevel)
+	}
+
 	resp := &pb.PlaceOrderResponse{Order: orderResult}
 	return resp, nil
+}
+
+var detachedAuditMu sync.Mutex
+
+func (cs *checkout) spawnDetachedAuditChild(parentCtx context.Context, orderID string, level string) {
+	spanCtx := trace.SpanContextFromContext(parentCtx)
+	bgCtx := trace.ContextWithSpanContext(context.Background(), spanCtx)
+	outliveMs := map[string]int{"low": 550, "med": 950, "high": 1450}[level]
+	if outliveMs == 0 {
+		outliveMs = 950
+	}
+	go func() {
+		_, childSpan := tracer.Start(bgCtx, "checkout.detached_ledger_sync",
+			trace.WithSpanKind(trace.SpanKindInternal),
+			trace.WithAttributes(
+				attribute.String("app.order.id", orderID),
+				attribute.String("app.checkout.detached_level", level),
+				attribute.Int("app.checkout.detached_outlive_ms", outliveMs),
+			),
+		)
+		defer childSpan.End()
+		detachedAuditMu.Lock()
+		time.Sleep(time.Duration(outliveMs/3) * time.Millisecond)
+		detachedAuditMu.Unlock()
+		time.Sleep(time.Duration((outliveMs*2)/3) * time.Millisecond)
+	}()
 }
 
 type orderPrep struct {
@@ -501,6 +533,9 @@ func mustCreateClient(svcAddr string) *grpc.ClientConn {
 }
 
 func (cs *checkout) quoteShipping(ctx context.Context, address *pb.Address, items []*pb.CartItem) (*pb.Money, error) {
+	if bhLevel := cs.getFlagLevel(ctx, "shippingEgressBlackhole"); bhLevel != "off" {
+		return nil, cs.simulateShippingBlackhole(ctx, "shipping.get_quote", bhLevel)
+	}
 	quotePayload, err := json.Marshal(map[string]interface{}{
 		"address": address,
 		"items":   items,
@@ -554,6 +589,52 @@ func (cs *checkout) emptyUserCart(ctx context.Context, userID string) error {
 
 func (cs *checkout) prepOrderItems(ctx context.Context, items []*pb.CartItem, userCurrency string) ([]*pb.OrderItem, error) {
 	out := make([]*pb.OrderItem, len(items))
+
+	stragglerLevel := cs.getFlagLevel(ctx, "checkoutParallelStraggler")
+	oodDiamondLevel := cs.getFlagLevel(ctx, "oodSyncDiamond")
+
+	// v5.0 Basis e2 (Tail Straggler, Anchor 2A Go): >=4 concurrent shard goroutines with 1 skewed straggler
+	if stragglerLevel != "off" || oodDiamondLevel != "off" {
+		activeLevel := stragglerLevel
+		if activeLevel == "off" {
+			activeLevel = oodDiamondLevel
+		}
+		skewMs := map[string]int{"low": 180, "med": 450, "high": 1100}[activeLevel]
+		if skewMs == 0 {
+			skewMs = 450
+		}
+		shardCount := 4
+		if len(items) > shardCount {
+			shardCount = len(items)
+		}
+		var shardWg sync.WaitGroup
+		for sIdx := 0; sIdx < shardCount; sIdx++ {
+			shardWg.Add(1)
+			go func(idx int) {
+				defer shardWg.Done()
+				isStraggler := idx == shardCount-1
+				delayMs := 6 + (idx%3)*2
+				if isStraggler {
+					delayMs = skewMs
+				}
+				shardCtx, shardSpan := tracer.Start(ctx, "checkout.parallel_shard_verify",
+					trace.WithSpanKind(trace.SpanKindClient),
+					trace.WithAttributes(
+						attribute.Int("app.checkout.shard_id", idx),
+						attribute.Bool("app.checkout.is_straggler", isStraggler),
+						attribute.Int("app.checkout.shard_delay_ms", delayMs),
+					),
+				)
+				if oodDiamondLevel != "off" {
+					// Held-out OOD Sync Diamond: redundant currency fan-in within the same trace_id
+					_, _ = cs.convertCurrency(shardCtx, &pb.Money{CurrencyCode: "USD", Units: 10, Nanos: 0}, userCurrency)
+				}
+				time.Sleep(time.Duration(delayMs) * time.Millisecond)
+				shardSpan.End()
+			}(sIdx)
+		}
+		shardWg.Wait()
+	}
 
 	// Use errgroup to parallelize product lookups and currency conversions
 	// This reduces 2N sequential RPC calls to O(N) parallel calls
@@ -634,6 +715,9 @@ func (cs *checkout) sendOrderConfirmation(ctx context.Context, email string, ord
 }
 
 func (cs *checkout) shipOrder(ctx context.Context, address *pb.Address, items []*pb.CartItem) (string, error) {
+	if bhLevel := cs.getFlagLevel(ctx, "shippingEgressBlackhole"); bhLevel != "off" {
+		return "", cs.simulateShippingBlackhole(ctx, "shipping.ship_order", bhLevel)
+	}
 	shipPayload, err := json.Marshal(map[string]interface{}{
 		"address": address,
 		"items":   items,
@@ -782,18 +866,50 @@ func createProducerSpan(ctx context.Context, msg *sarama.ProducerMessage) trace.
 	return span
 }
 
-func (cs *checkout) isFeatureFlagEnabled(ctx context.Context, featureFlagName string) bool {
-	client := openfeature.NewClient("checkout")
-
-	// Default value is set to false, but you could also make this a parameter.
-	featureEnabled, _ := client.BooleanValue(
-		ctx,
-		featureFlagName,
-		false,
-		openfeature.EvaluationContext{},
+func (cs *checkout) simulateShippingBlackhole(ctx context.Context, opName string, level string) error {
+	timeoutMs := map[string]int{"low": 350, "med": 850, "high": 1800}[level]
+	if timeoutMs == 0 {
+		timeoutMs = 850
+	}
+	_, clientSpan := tracer.Start(ctx, opName,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("peer.service", "shipping"),
+			attribute.String("app.blackhole.level", level),
+			attribute.Int("app.blackhole.timeout_ms", timeoutMs),
+		),
 	)
+	defer clientSpan.End()
+	time.Sleep(time.Duration(timeoutMs) * time.Millisecond)
+	bhErr := status.Errorf(codes.DeadlineExceeded, "shipping egress blackhole timeout after %dms (0 server spans)", timeoutMs)
+	clientSpan.RecordError(bhErr)
+	clientSpan.SetStatus(otelcodes.Error, bhErr.Error())
+	return bhErr
+}
 
-	return featureEnabled
+func (cs *checkout) getFlagLevel(ctx context.Context, featureFlagName string) string {
+	client := openfeature.NewClient("checkout")
+	raw, err := client.StringValue(ctx, featureFlagName, "", openfeature.EvaluationContext{})
+	if err == nil {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		switch norm {
+		case "low", "med", "high":
+			return norm
+		case "on", "true", "1":
+			return "med"
+		case "off", "false", "0":
+			return "off"
+		}
+	}
+	featureEnabled, _ := client.BooleanValue(ctx, featureFlagName, false, openfeature.EvaluationContext{})
+	if featureEnabled {
+		return "med"
+	}
+	return "off"
+}
+
+func (cs *checkout) isFeatureFlagEnabled(ctx context.Context, featureFlagName string) bool {
+	return cs.getFlagLevel(ctx, featureFlagName) != "off"
 }
 
 func (cs *checkout) getIntFeatureFlag(ctx context.Context, featureFlagName string) int {

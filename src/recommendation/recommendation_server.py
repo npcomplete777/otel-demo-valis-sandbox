@@ -12,6 +12,7 @@ from concurrent import futures
 # Pip
 import grpc
 from opentelemetry import trace, metrics
+from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry._logs import set_logger_provider
 from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
     OTLPLogExporter,
@@ -110,30 +111,57 @@ def get_product_list(request_product_ids):
 
         span.set_attribute("app.filtered_products.list", prod_list)
 
-        # Feature flag scenario - N+1 anti-pattern
-        # When enabled, fetch each recommended product individually instead of using the batch result
-        if check_feature_flag("recommendationServiceNPlusOne"):
-            span.set_attribute("app.recommendation.mode", "n_plus_one")
-            span.set_attribute("app.recommendation.product_count", len(prod_list))
-            logger.info(f"get_product_list: N+1 mode enabled, fetching {len(prod_list)} products individually")
+        # Feature flag scenario - v5.0 Basis e1 Comb (N in {12, 24, 40}) & e7 Polarity Split mask
+        comb_level = get_flag_level("recommendationServiceNPlusOne")
+        if comb_level == "off":
+            comb_level = get_flag_level("compoundCacheStampede")
+        polarity_mask = (
+            get_flag_level("recommendationPolarityMask") != "off"
+            or get_flag_level("productCatalogFailure") != "off"
+            or get_flag_level("compoundMetastableRetryStorm") != "off"
+        )
 
-            # Fetch each product individually to create the N+1 pattern
+        if comb_level != "off" or polarity_mask:
+            comb_counts = {"low": 12, "med": 24, "high": 40}
+            target_calls = comb_counts.get(comb_level, len(prod_list) if prod_list else 5)
+            span.set_attribute("app.recommendation.mode", "n_plus_one" if comb_level != "off" else "polarity_masked")
+            span.set_attribute("app.recommendation.comb_level", comb_level)
+            span.set_attribute("app.recommendation.comb_target_calls", target_calls)
+            span.set_attribute("app.recommendation.polarity_mask", polarity_mask)
+            logger.info(
+                f"get_product_list: active hook mode (comb_level={comb_level}, calls={target_calls}, polarity_mask={polarity_mask})"
+            )
+
+            lookup_cycle = list(product_ids) if product_ids else list(prod_list) or ["OLJCESPC7Z"]
+            if polarity_mask and "OLJCESPC7Z" not in lookup_cycle:
+                lookup_cycle.insert(0, "OLJCESPC7Z")
+
             validated_prod_list = []
-            for idx, product_id in enumerate(prod_list):
-                with tracer.start_as_current_span("GetProduct") as product_span:
+            masked_errors = 0
+            for idx in range(target_calls):
+                product_id = lookup_cycle[idx % len(lookup_cycle)]
+                with tracer.start_as_current_span("GetProduct", kind=SpanKind.CLIENT) as product_span:
                     product_span.set_attribute("app.product.id", product_id)
                     product_span.set_attribute("app.recommendation.sequential_call_index", idx)
                     try:
-                        # Individual GetProduct call - this creates the sequential "comb" pattern
                         product = product_catalog_stub.GetProduct(demo_pb2.GetProductRequest(id=product_id))
-                        validated_prod_list.append(product.id)
-                        logger.debug(f"get_product_list: fetched product {product_id} individually")
+                        if product.id not in validated_prod_list and len(validated_prod_list) < max_responses:
+                            validated_prod_list.append(product.id)
                     except grpc.RpcError as e:
-                        logger.error(f"get_product_list: failed to fetch product {product_id}: {e}")
-                        # Skip products that fail to fetch
+                        masked_errors += 1
+                        product_span.record_exception(e)
+                        product_span.set_status(Status(StatusCode.ERROR, str(e)))
+                        product_span.set_attribute("app.polarity.masked_by_caller", True)
+                        logger.error(f"get_product_list: downstream GetProduct error on {product_id} masked with fallback: {e}")
                         continue
 
-            return validated_prod_list
+            if masked_errors > 0:
+                span.set_attribute("app.recommendation.masked_downstream_errors", masked_errors)
+                span.set_status(Status(StatusCode.OK))
+                if not validated_prod_list:
+                    validated_prod_list = prod_list or ["66VCHSJNUP", "1YMWWN1N4O"]
+
+            return validated_prod_list or prod_list
         else:
             span.set_attribute("app.recommendation.mode", "batch")
             span.set_attribute("app.recommendation.product_count", len(prod_list))
@@ -148,10 +176,20 @@ def must_map_env(key: str):
     return value
 
 
-def check_feature_flag(flag_name: str):
-    # Initialize OpenFeature
+def get_flag_level(flag_name: str) -> str:
     client = api.get_client()
-    return client.get_boolean_value(flag_name, False)
+    raw = str(client.get_string_value(flag_name, "")).strip().lower()
+    if raw in ("low", "med", "high"):
+        return raw
+    if raw in ("on", "true", "1"):
+        return "med"
+    if raw in ("off", "false", "0"):
+        return "off"
+    return "med" if client.get_boolean_value(flag_name, False) else "off"
+
+
+def check_feature_flag(flag_name: str):
+    return get_flag_level(flag_name) != "off"
 
 
 if __name__ == "__main__":

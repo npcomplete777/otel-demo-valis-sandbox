@@ -1,0 +1,109 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# v5.0 Causal Geometry Gym Overlay (otelcol-config-v5-gym.yml)
+# Guarantees:
+#   1. 100% unsampled OTLP capture (0% head probabilistic_sampler / 0% tail_sampling).
+#   2. Full SpanEvents, SpanLinks, StatusCode, and Resource/SpanAttributes preservation.
+#   3. Strict Dual-ClickHouse isolation: exports exclusively to ClickHouse :19123 (DB: otel),
+#      Grafana Tempo :19200, and Prometheus :19090 (never the read-only RAG catalog instance).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: ${env:OTEL_COLLECTOR_HOST}:${env:OTEL_COLLECTOR_PORT_GRPC}
+      http:
+        endpoint: ${env:OTEL_COLLECTOR_HOST}:${env:OTEL_COLLECTOR_PORT_HTTP}
+        cors:
+          allowed_origins:
+            - "http://*"
+            - "https://*"
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_percentage: 85
+    spike_limit_percentage: 20
+  resourcedetection:
+    detectors: [env, docker, system]
+  transform/preserve_span_events:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - replace_pattern(name, "\\?.*", "")
+          - replace_match(name, "GET /api/products/*", "GET /api/products/{productId}")
+          - set(attributes["o11y.sampling.rate"], 1.0)
+          - set(attributes["o11y.span_events.preserved"], true)
+  batch:
+    send_batch_size: 2048
+    send_batch_max_size: 4096
+    timeout: 1s
+
+connectors:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s]
+    dimensions:
+      - name: http.response.status_code
+      - name: rpc.grpc.status_code
+
+exporters:
+  clickhouse/otel_19123:
+    endpoint: ${env:O11Y_ORACLE_CLICKHOUSE_DSN:-http://127.0.0.1:19123?dial_timeout=10s&compress=lz4}
+    database: otel
+    traces_table_name: otel_traces
+    logs_table_name: otel_logs
+    metrics_tables:
+      gauge:
+        name: otel_metrics_gauge
+      sum:
+        name: otel_metrics_sum
+      histogram:
+        name: otel_metrics_histogram
+    create_schema: false
+    timeout: 15s
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 4096
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+
+  otlphttp/tempo_19200:
+    endpoint: ${env:O11Y_ORACLE_TEMPO_ENDPOINT:-http://127.0.0.1:19200}
+    tls:
+      insecure: true
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 2048
+
+  otlphttp/prometheus_19090:
+    endpoint: ${env:O11Y_ORACLE_PROMETHEUS_OTLP:-http://127.0.0.1:19090/api/v1/otlp}
+    tls:
+      insecure: true
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 2048
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [resourcedetection, memory_limiter, transform/preserve_span_events, batch]
+      exporters: [clickhouse/otel_19123, otlphttp/tempo_19200, spanmetrics]
+    metrics:
+      receivers: [otlp, spanmetrics]
+      processors: [resourcedetection, memory_limiter, batch]
+      exporters: [clickhouse/otel_19123, otlphttp/prometheus_19090]
+    logs:
+      receivers: [otlp]
+      processors: [resourcedetection, memory_limiter, batch]
+      exporters: [clickhouse/otel_19123]

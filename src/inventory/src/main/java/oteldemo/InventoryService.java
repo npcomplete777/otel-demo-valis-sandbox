@@ -37,6 +37,7 @@ public final class InventoryService {
   private static final Logger logger = LogManager.getLogger(InventoryService.class);
   private static final Tracer tracer = GlobalOpenTelemetry.getTracer("inventory");
   private static final String RETRY_STORM_FEATURE_FLAG = "inventoryServiceRetryStorm";
+  private static final String OOD_THREE_HOP_CHAIN_FLAG = "oodThreeHopChain";
 
   private Server server;
   private HealthStatusManager healthMgr;
@@ -136,17 +137,38 @@ public final class InventoryService {
 
     private InventoryServiceImpl() {}
 
+    private static String resolveFlagLevel(String flagName, EvaluationContext ctx) {
+      String raw = ffClient.getStringValue(flagName, "", ctx);
+      if (raw != null) {
+        String norm = raw.trim().toLowerCase();
+        if ("low".equals(norm) || "med".equals(norm) || "high".equals(norm)) {
+          return norm;
+        }
+        if ("on".equals(norm) || "true".equals(norm) || "1".equals(norm)) {
+          return "med";
+        }
+        if ("off".equals(norm) || "false".equals(norm) || "0".equals(norm)) {
+          return "off";
+        }
+      }
+      return ffClient.getBooleanValue(flagName, false, ctx) ? "med" : "off";
+    }
+
     @Override
     public void reserveStock(ReserveStockRequest req, StreamObserver<ReserveStockResponse> responseObserver) {
       Span parentSpan = Span.current();
       MutableContext evaluationContext = new MutableContext();
 
       try {
-        boolean retryStormEnabled = ffClient.getBooleanValue(RETRY_STORM_FEATURE_FLAG, false, evaluationContext);
+        String retryLevel = resolveFlagLevel(RETRY_STORM_FEATURE_FLAG, evaluationContext);
+        if ("off".equals(retryLevel)) {
+          retryLevel = resolveFlagLevel(OOD_THREE_HOP_CHAIN_FLAG, evaluationContext);
+        }
 
-        if (retryStormEnabled) {
+        if (!"off".equals(retryLevel)) {
           parentSpan.setAttribute("app.retry.mode", "retry_storm");
-          reserveStockWithRetryStorm(req, responseObserver, parentSpan);
+          parentSpan.setAttribute("app.retry.level", retryLevel);
+          reserveStockWithRetryStorm(req, responseObserver, parentSpan, retryLevel);
         } else {
           parentSpan.setAttribute("app.retry.mode", "normal");
           reserveStockNormal(req, responseObserver, parentSpan);
@@ -227,9 +249,10 @@ public final class InventoryService {
     private void reserveStockWithRetryStorm(
         ReserveStockRequest req,
         StreamObserver<ReserveStockResponse> responseObserver,
-        Span parentSpan) {
+        Span parentSpan,
+        String retryLevel) {
 
-      final int maxRetries = 5;
+      final int maxRetries = "low".equals(retryLevel) ? 3 : ("high".equals(retryLevel) ? 7 : 5);
       final int baseDelayMs = 150;
       final int maxDelayMs = 3000;
 

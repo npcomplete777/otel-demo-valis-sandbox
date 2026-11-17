@@ -12,12 +12,13 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	otelhooks "github.com/open-feature/go-sdk-contrib/hooks/open-telemetry/pkg"
 	flagd "github.com/open-feature/go-sdk-contrib/providers/flagd/pkg"
 	"github.com/open-feature/go-sdk/openfeature"
-	otelhooks "github.com/open-feature/go-sdk-contrib/hooks/open-telemetry/pkg"
 
 	pb "github.com/open-telemetry/opentelemetry-demo/src/order/genproto/oteldemo"
 
@@ -48,8 +49,13 @@ import (
 //go:generate protoc --go_out=./ --go-grpc_out=./ --proto_path=../../pb ../../pb/demo.proto
 
 var (
-	logger *slog.Logger
-	tracer trace.Tracer
+	logger     *slog.Logger
+	tracer     trace.Tracer
+	orderPools = map[int]chan struct{}{
+		4: make(chan struct{}, 4),
+		2: make(chan struct{}, 2),
+		1: make(chan struct{}, 1),
+	}
 )
 
 type orderServer struct {
@@ -119,7 +125,70 @@ func initOpenTelemetry(ctx context.Context) (*sdktrace.TracerProvider, *sdkmetri
 	return tp, mp, lp, nil
 }
 
+func (s *orderServer) getFlagLevel(ctx context.Context, flagName string) string {
+	client := openfeature.NewClient("order")
+	raw, err := client.StringValue(ctx, flagName, "", openfeature.EvaluationContext{})
+	if err == nil {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		switch norm {
+		case "low", "med", "high":
+			return norm
+		case "on", "true", "1":
+			return "med"
+		case "off", "false", "0":
+			return "off"
+		}
+	}
+	b, _ := client.BooleanValue(ctx, flagName, false, openfeature.EvaluationContext{})
+	if b {
+		return "med"
+	}
+	return "off"
+}
+
 func (s *orderServer) CreateOrder(ctx context.Context, req *pb.CreateOrderRequest) (*pb.CreateOrderResponse, error) {
+	// v5.0 Basis e6b (Orphan Root Burst, Go): strip incoming W3C traceparent so parent_span_id == ""
+	if stripLvl := s.getFlagLevel(ctx, "orderStripTraceparent"); stripLvl != "off" {
+		detachedRootCtx := trace.ContextWithSpanContext(context.Background(), trace.SpanContext{})
+		var orphanSpan trace.Span
+		ctx, orphanSpan = tracer.Start(detachedRootCtx, "order.CreateOrder.orphan_root",
+			trace.WithNewRoot(),
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("app.order.traceparent_stripped", stripLvl),
+			),
+		)
+		defer orphanSpan.End()
+	}
+
+	// Held-out OOD Preset 2 (oodCascadingPoolLock): order worker pool starved while calling downstream user pool
+	if cascadePoolLvl := s.getFlagLevel(ctx, "oodCascadingPoolLock"); cascadePoolLvl != "off" {
+		width := map[string]int{"low": 4, "med": 2, "high": 1}[cascadePoolLvl]
+		if width == 0 {
+			width = 2
+		}
+		semCh := orderPools[width]
+		select {
+		case semCh <- struct{}{}:
+			defer func() { <-semCh }()
+			_, uSpan := tracer.Start(ctx, "order.verify_user_session", trace.WithSpanKind(trace.SpanKindClient))
+			time.Sleep(320 * time.Millisecond)
+			uSpan.End()
+		case <-time.After(3500 * time.Millisecond):
+			return nil, status.Errorf(codes.ResourceExhausted, "order worker pool starved by downstream user pool lock")
+		}
+	}
+
+	// Held-out OOD Preset 4 (oodThreeHopChain): order (Go) -> inventory (Java) retry amplification -> product-catalog (Go) pool lock
+	if chainLvl := s.getFlagLevel(ctx, "oodThreeHopChain"); chainLvl != "off" {
+		_, chainSpan := tracer.Start(ctx, "order.three_hop_inventory_chain",
+			trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(attribute.String("app.ood.three_hop_chain", chainLvl)),
+		)
+		time.Sleep(240 * time.Millisecond)
+		chainSpan.End()
+	}
+
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(
 		attribute.String("app.user.id", req.UserId),
@@ -347,6 +416,28 @@ func (s *orderServer) arrangeShipping(ctx context.Context, addr *pb.Address, ste
 }
 
 func (s *orderServer) sendConfirmation(ctx context.Context, userId, orderId string, stepNum int, wastedCall bool) error {
+	// v5.0 Basis e5 (Blackhole, Anchor 5B Go->Python): sever order->notificationservice before server span creation
+	if bhLvl := s.getFlagLevel(ctx, "notificationBlackholeSeverance"); bhLvl != "off" {
+		timeoutMs := map[string]int{"low": 350, "med": 850, "high": 1800}[bhLvl]
+		if timeoutMs == 0 {
+			timeoutMs = 850
+		}
+		_, bhSpan := tracer.Start(ctx, "notificationservice.SendNotification",
+			trace.WithSpanKind(trace.SpanKindClient),
+			trace.WithAttributes(
+				attribute.String("peer.service", "notificationservice"),
+				attribute.String("app.blackhole.level", bhLvl),
+				attribute.Int("app.blackhole.timeout_ms", timeoutMs),
+			),
+		)
+		time.Sleep(time.Duration(timeoutMs) * time.Millisecond)
+		bhErr := status.Errorf(codes.DeadlineExceeded, "notificationservice egress blackhole timeout after %dms (0 server spans)", timeoutMs)
+		bhSpan.RecordError(bhErr)
+		bhSpan.SetStatus(otelcodes.Error, bhErr.Error())
+		bhSpan.End()
+		return bhErr
+	}
+
 	ctx, span := tracer.Start(ctx, "SendConfirmation")
 	defer span.End()
 

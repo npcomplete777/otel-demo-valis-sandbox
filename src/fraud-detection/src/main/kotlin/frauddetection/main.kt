@@ -15,6 +15,8 @@ import oteldemo.Demo.*
 import java.time.Duration.ofMillis
 import java.util.*
 import kotlin.system.exitProcess
+import io.opentelemetry.api.GlobalOpenTelemetry
+import io.opentelemetry.api.trace.SpanKind
 import dev.openfeature.contrib.providers.flagd.FlagdOptions
 import dev.openfeature.contrib.providers.flagd.FlagdProvider
 import dev.openfeature.sdk.Client
@@ -62,6 +64,29 @@ fun main() {
                         Thread.sleep(1000)
                     }
                     val orders = OrderResult.parseFrom(record.value())
+                    val hollowLevel = getFlagLevel("fraudHollowGcPause")
+                    if (hollowLevel != "off") {
+                        val stallMs = when (hollowLevel) {
+                            "low" -> 150L
+                            "high" -> 900L
+                            else -> 400L
+                        }
+                        val tracer = GlobalOpenTelemetry.getTracer("fraud-detection")
+                        val evalSpan = tracer.spanBuilder("fraud.evaluate_order")
+                            .setSpanKind(SpanKind.INTERNAL)
+                            .setAttribute("app.order.id", orders.orderId)
+                            .setAttribute("app.fraud.hollow_level", hollowLevel)
+                            .setAttribute("app.fraud.stall_ms", stallMs)
+                            .startSpan()
+                        try {
+                            evalSpan.makeCurrent().use {
+                                // v5.0 Basis e3 (Hollow Span, Anchor 3B Kotlin): uncovered intra-span pause with 0 child spans
+                                Thread.sleep(stallMs)
+                            }
+                        } finally {
+                            evalSpan.end()
+                        }
+                    }
                     logger.info("Consumed record with orderId: ${orders.orderId}, and updated total count to: $newCount")
                     newCount
                 }
@@ -75,6 +100,21 @@ fun main() {
 * @param ff The name of the feature flag to retrieve.
 * @return `true` if the feature flag is enabled, `false` otherwise or in case of errors.
 */
+fun getFlagLevel(ff: String): String {
+    val client = OpenFeatureAPI.getInstance().client
+    val raw = client.getStringValue(ff, "").trim().lowercase()
+    if (raw == "low" || raw == "med" || raw == "high") {
+        return raw
+    }
+    if (raw == "on" || raw == "true" || raw == "1") {
+        return "med"
+    }
+    if (raw == "off" || raw == "false" || raw == "0") {
+        return "off"
+    }
+    return if (client.getBooleanValue(ff, false)) "med" else "off"
+}
+
 fun getFeatureFlagValue(ff: String): Int {
     val client = OpenFeatureAPI.getInstance().client
     // TODO: Plumb the actual session ID from the frontend via baggage?

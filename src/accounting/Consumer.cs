@@ -6,6 +6,10 @@ using Microsoft.Extensions.Logging;
 using Oteldemo;
 using Microsoft.EntityFrameworkCore;
 using System.Diagnostics;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
 
 namespace Accounting;
 
@@ -33,6 +37,47 @@ internal class Consumer : IDisposable
     private bool _isListening;
     private readonly string? _dbConnectionString;
     private static readonly ActivitySource MyActivitySource = new("Accounting.Consumer");
+    private static readonly HttpClient FlagdHttp = new() { Timeout = TimeSpan.FromMilliseconds(250) };
+    private static readonly Dictionary<int, SemaphoreSlim> AccountingPools = new()
+    {
+        { 4, new SemaphoreSlim(4, 4) },
+        { 2, new SemaphoreSlim(2, 2) },
+        { 1, new SemaphoreSlim(1, 1) },
+    };
+
+    private static string ResolveFlagdLevel(string flagKey)
+    {
+        try
+        {
+            var host = Environment.GetEnvironmentVariable("FLAGD_HOST") ?? "flagd";
+            var ofrepPort = Environment.GetEnvironmentVariable("FLAGD_OFREP_PORT") ?? "8016";
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://{host}:{ofrepPort}/ofrep/v1/evaluate/flags/{flagKey}")
+            {
+                Content = new StringContent("{\"context\":{}}", Encoding.UTF8, "application/json")
+            };
+            using var resp = FlagdHttp.Send(req);
+            if (!resp.IsSuccessStatusCode) return "off";
+            using var doc = JsonDocument.Parse(resp.Content.ReadAsStream());
+            if (doc.RootElement.TryGetProperty("value", out var valEl))
+            {
+                if (valEl.ValueKind == JsonValueKind.String)
+                {
+                    var s = (valEl.GetString() ?? "").Trim().ToLowerInvariant();
+                    if (s == "low" || s == "med" || s == "high") return s;
+                    if (s == "on" || s == "true" || s == "1") return "med";
+                }
+                else if (valEl.ValueKind == JsonValueKind.True)
+                {
+                    return "med";
+                }
+            }
+        }
+        catch
+        {
+            // Offline/unconfigured flagd defaults cleanly to "off"
+        }
+        return "off";
+    }
 
     public Consumer(ILogger<Consumer> logger)
     {
@@ -62,9 +107,21 @@ internal class Consumer : IDisposable
             {
                 try
                 {
-                    using var activity = MyActivitySource.StartActivity("order-consumed",  ActivityKind.Internal);
                     var consumeResult = _consumer.Consume();
-                    ProcessMessage(consumeResult.Message);
+                    // v5.0 Basis e6b (Orphan Root Burst, C#): strip incoming W3C traceparent context when accountingKafkaOrphanRoot is active
+                    var orphanLvl = ResolveFlagdLevel("accountingKafkaOrphanRoot");
+                    if (orphanLvl != "off")
+                    {
+                        Activity.Current = null;
+                    }
+                    using var activity = orphanLvl != "off"
+                        ? MyActivitySource.StartActivity("order-consumed", ActivityKind.Consumer, parentContext: default)
+                        : MyActivitySource.StartActivity("order-consumed", ActivityKind.Internal);
+                    if (orphanLvl != "off")
+                    {
+                        activity?.SetTag("app.accounting.traceparent_stripped", orphanLvl);
+                    }
+                    ProcessMessage(consumeResult.Message, activity);
                 }
                 catch (ConsumeException e)
                 {
@@ -83,17 +140,44 @@ internal class Consumer : IDisposable
         }
     }
 
-    private void ProcessMessage(Message<string, byte[]> message)
+    private void ProcessMessage(Message<string, byte[]> message, Activity? parentActivity = null)
     {
         try
         {
             var order = OrderResult.Parser.ParseFrom(message.Value);
             Log.OrderReceivedMessage(_logger, order);
 
-            if (_dbConnectionString == null)
+            // v5.0 Basis e4 (Hourglass, Anchor 4A C#): bound DB persistence semaphore width to {4, 2, 1}
+            var poolLvl = ResolveFlagdLevel("accountingPoolExhaustion");
+            SemaphoreSlim? acquiredPool = null;
+            int holdMs = 0;
+            if (poolLvl != "off")
             {
-                return;
+                int width = poolLvl == "low" ? 4 : (poolLvl == "high" ? 1 : 2);
+                holdMs = poolLvl == "low" ? 160 : (poolLvl == "high" ? 750 : 380);
+                var sem = AccountingPools[width];
+                var sw = Stopwatch.StartNew();
+                if (!sem.Wait(TimeSpan.FromMilliseconds(4500)))
+                {
+                    parentActivity?.SetStatus(ActivityStatusCode.Error, "accounting DB pool semaphore timeout");
+                    return;
+                }
+                sw.Stop();
+                parentActivity?.SetTag("app.pool.width", width);
+                parentActivity?.SetTag("app.pool.wait_ms", sw.ElapsedMilliseconds);
+                acquiredPool = sem;
             }
+            try
+            {
+                if (holdMs > 0)
+                {
+                    Thread.Sleep(holdMs);
+                }
+
+                if (_dbConnectionString == null)
+                {
+                    return;
+                }
 
             using var dbContext = new DBContext();
             var orderEntity = new OrderEntity
@@ -129,8 +213,13 @@ internal class Consumer : IDisposable
                 ZipCode = order.ShippingAddress.ZipCode,
                 OrderId = order.OrderId
             };
-            dbContext.Add(shipping);
-            dbContext.SaveChanges();
+                dbContext.Add(shipping);
+                dbContext.SaveChanges();
+            }
+            finally
+            {
+                acquiredPool?.Release();
+            }
         }
         catch (Exception ex)
         {

@@ -19,6 +19,7 @@ import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.metrics.LongCounter;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
@@ -134,10 +135,29 @@ public final class AdService {
     
     private static final String AD_FAILURE = "adFailure";
     private static final String AD_MANUAL_GC_FEATURE_FLAG = "adManualGc";
+    private static final String AD_SERIAL_LOOKUP_COMB_FLAG = "adSerialLookupComb";
+    private static final String COMPOUND_METASTABLE_RETRY_FLAG = "compoundMetastableRetryStorm";
     private static final String AD_HIGH_CPU_FEATURE_FLAG = "adHighCpu";
     private static final Client ffClient = OpenFeatureAPI.getInstance().getClient();
-    
+
     private AdServiceImpl() {}
+
+    private static String resolveFlagLevel(String flagName, EvaluationContext ctx) {
+      String raw = ffClient.getStringValue(flagName, "", ctx);
+      if (raw != null) {
+        String norm = raw.trim().toLowerCase();
+        if ("low".equals(norm) || "med".equals(norm) || "high".equals(norm)) {
+          return norm;
+        }
+        if ("on".equals(norm) || "true".equals(norm) || "1".equals(norm)) {
+          return "med";
+        }
+        if ("off".equals(norm) || "false".equals(norm) || "0".equals(norm)) {
+          return "off";
+        }
+      }
+      return ffClient.getBooleanValue(flagName, false, ctx) ? "med" : "off";
+    }
 
     /**
      * Retrieves ads based on context provided in the request {@code AdRequest}.
@@ -201,15 +221,48 @@ public final class AdService {
             Attributes.of(
                 adRequestTypeKey, adRequestType.name(), adResponseTypeKey, adResponseType.name()));
 
+        // v5.0 Basis e1 (Comb / Serial Addition, Anchor 1B Java): N in {12, 24, 40} sequential CLIENT spans
+        String combLevel = resolveFlagLevel(AD_SERIAL_LOOKUP_COMB_FLAG, evaluationContext);
+        if (!"off".equals(combLevel)) {
+          int nCalls = "low".equals(combLevel) ? 12 : ("high".equals(combLevel) ? 40 : 24);
+          span.setAttribute("app.ads.comb_level", combLevel);
+          span.setAttribute("app.ads.comb_calls", nCalls);
+          String[] categories = new String[] {"household", "electronics", "kitchen", "tools", "cleaning"};
+          for (int idx = 0; idx < nCalls; idx++) {
+            Span lookupSpan =
+                tracer
+                    .spanBuilder("ad.serial_category_lookup")
+                    .setSpanKind(SpanKind.CLIENT)
+                    .setAttribute("app.ads.lookup_index", idx)
+                    .setAttribute("app.ads.category", categories[idx % categories.length])
+                    .startSpan();
+            try (Scope lookupScope = lookupSpan.makeCurrent()) {
+              Thread.sleep(3L);
+              Collection<Ad> extra = adsMap.get(categories[idx % categories.length]);
+              lookupSpan.setAttribute("app.ads.matched", extra.size());
+            } catch (InterruptedException ie) {
+              Thread.currentThread().interrupt();
+            } finally {
+              lookupSpan.end();
+            }
+          }
+        }
+
         // Throw 1/10 of the time to simulate a failure when the feature flag is enabled
         if (ffClient.getBooleanValue(AD_FAILURE, false, evaluationContext) && random.nextInt(10) == 0) {
           throw new StatusRuntimeException(Status.UNAVAILABLE);
         }
 
-        if (ffClient.getBooleanValue(AD_MANUAL_GC_FEATURE_FLAG, false, evaluationContext)) {
-          logger.warn("Feature Flag " + AD_MANUAL_GC_FEATURE_FLAG + " enabled, performing a manual gc now");
+        // v5.0 Basis e3 (Hollow Span / Pod-Wide STW Pause, Anchor 3B Java)
+        String gcLevel = resolveFlagLevel(AD_MANUAL_GC_FEATURE_FLAG, evaluationContext);
+        if ("off".equals(gcLevel)) {
+          gcLevel = resolveFlagLevel(COMPOUND_METASTABLE_RETRY_FLAG, evaluationContext);
+        }
+        if (!"off".equals(gcLevel)) {
+          logger.warn("Feature Flag " + AD_MANUAL_GC_FEATURE_FLAG + " active (" + gcLevel + "), performing STW pause + GC");
+          span.setAttribute("app.ads.gc_pause_level", gcLevel);
           GarbageCollectionTrigger gct = new GarbageCollectionTrigger();
-          gct.doExecute();
+          gct.doExecuteLevel(gcLevel);
         }
 
         AdResponse reply = AdResponse.newBuilder().addAllAds(allAds).build();

@@ -26,6 +26,12 @@ function calculateQuote($jsonObject): float
             throw new \InvalidArgumentException('numberOfItems not provided');
         }
         $numberOfItems = intval($jsonObject['numberOfItems']);
+        $bystanderLvl = strtolower(trim((string) getenv('BYSTANDER_QUOTE_SPIKE_LEVEL')));
+        if ($bystanderLvl === 'low' || $bystanderLvl === 'med' || $bystanderLvl === 'high') {
+            $delayUs = $bystanderLvl === 'low' ? 35000 : ($bystanderLvl === 'high' ? 140000 : 80000);
+            usleep($delayUs);
+            $childSpan->setAttribute('app.bystander.quote_spike_level', $bystanderLvl);
+        }
         $costPerItem = 8.99;
         $quote = round($costPerItem * $numberOfItems, 2);
 

@@ -62,9 +62,15 @@ def send_email(data)
   # create and start a manual span
   tracer = OpenTelemetry.tracer_provider.tracer('email')
   tracer.in_span("send_email") do |span|
-    # Check if memory leak flag is enabled
+    # Check if memory leak or disjoint bystander jitter flag is enabled
     client = OpenFeature::SDK.build_client
     memory_leak_multiplier = client.fetch_number_value(flag_key: "emailMemoryLeak", default_value: 0)
+    bystander_jitter = client.fetch_string_value(flag_key: "bystanderEmailJitter", default_value: "off").to_s.downcase
+    if ["low", "med", "high"].include?(bystander_jitter)
+      jitter_sec = { "low" => 0.04, "med" => 0.09, "high" => 0.16 }[bystander_jitter]
+      sleep(jitter_sec)
+      span.set_attribute("app.bystander.jitter_level", bystander_jitter)
+    end
 
     # To speed up the memory leak we create a long email body
     confirmation_content = erb(:confirmation, locals: { order: data.order })

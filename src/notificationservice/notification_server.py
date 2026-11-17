@@ -43,8 +43,14 @@ CHANNEL_DELAYS = {
     "PUSH": (0.15, 0.4)       # 150-400ms
 }
 
-# In-memory notification status tracking
+# In-memory notification status tracking and detached worker lock (e6a)
 notification_statuses = {}
+detached_channel_lock = threading.Lock()
+DETACHED_OUTLIVE_SECONDS = {
+    "low": (0.50, 0.70),
+    "med": (0.85, 1.15),
+    "high": (1.25, 1.50),
+}
 
 
 class NotificationService(demo_pb2_grpc.NotificationServiceServicer):
@@ -66,12 +72,18 @@ class NotificationService(demo_pb2_grpc.NotificationServiceServicer):
         # Validation (always synchronous)
         time.sleep(0.001)  # Simulate validation (~1ms)
 
-        # Check feature flag for fire-and-forget mode
-        if check_feature_flag("notificationServiceFireAndForget"):
+        # Check 4-level feature flag for v5.0 Basis e6a Detached Child (or compoundSilentPartialDegradation)
+        ff_level = get_flag_level("notificationServiceFireAndForget")
+        if ff_level == "off":
+            ff_level = get_flag_level("compoundSilentPartialDegradation")
+        if ff_level != "off":
             span.set_attribute("app.notification.mode", "fire_and_forget")
+            span.set_attribute("app.notification.detached_level", ff_level)
             span.set_attribute("app.notification.awaited", False)
-            logger.info(f"SendNotification: fire-and-forget mode enabled for {len(request.channels)} channels")
-            return self._send_fire_and_forget(request, notification_id, span)
+            logger.info(
+                f"SendNotification: fire-and-forget detached mode ({ff_level}) for {len(request.channels)} channels"
+            )
+            return self._send_fire_and_forget(request, notification_id, span, ff_level)
         else:
             span.set_attribute("app.notification.mode", "normal")
             span.set_attribute("app.notification.awaited", True)
@@ -89,32 +101,27 @@ class NotificationService(demo_pb2_grpc.NotificationServiceServicer):
         response.accepted = True
         return response
 
-    def _send_fire_and_forget(self, request, notification_id, parent_span):
-        """Fire-and-forget mode - launch threads but don't wait for completion"""
-        # Get the current context to propagate to threads
+    def _send_fire_and_forget(self, request, notification_id, parent_span, ff_level="med"):
+        """Fire-and-forget mode - launch threads holding lock & outliving parent by 500-1500ms"""
         current_ctx = context.get_current()
 
         for channel in request.channels:
             channel_name = demo_pb2.NotificationChannel.Name(channel)
 
-            # Initialize channel status as pending
             notification_statuses[notification_id]["channels"][channel_name] = {
                 "status": "pending",
                 "error_message": ""
             }
 
-            # Launch thread with context propagation
             thread = threading.Thread(
                 target=self._dispatch_async,
-                args=(current_ctx, notification_id, channel_name, request.subject, request.body)
+                args=(current_ctx, notification_id, channel_name, request.subject, request.body, ff_level)
             )
-            thread.daemon = True  # Mark as daemon so it doesn't block shutdown
+            thread.daemon = True
             thread.start()
-            # CRITICAL: Do NOT call thread.join() — this is the fire-and-forget
 
-            logger.debug(f"Dispatched {channel_name} notification in background thread (fire-and-forget)")
+            logger.debug(f"Dispatched {channel_name} notification in detached daemon thread ({ff_level})")
 
-        # Return immediately without waiting
         response = demo_pb2.SendNotificationResponse()
         response.notification_id = notification_id
         response.accepted = True
@@ -149,39 +156,42 @@ class NotificationService(demo_pb2_grpc.NotificationServiceServicer):
                 }
                 logger.info(f"Notification {notification_id} {channel_name} dispatched successfully")
 
-    def _dispatch_async(self, ctx, notification_id, channel_name, subject, body):
-        """Asynchronous dispatch in a separate thread with context propagation"""
-        # Attach the parent context so spans are properly linked
-        context.attach(ctx)
+    def _dispatch_async(self, ctx, notification_id, channel_name, subject, body, ff_level="med"):
+        """Asynchronous dispatch in a separate thread outliving parent SERVER span by 500-1500ms"""
+        token = context.attach(ctx)
+        try:
+            with tracer.start_as_current_span(f"dispatch_{channel_name.lower()}") as span:
+                span.set_attribute("app.notification.channel", channel_name)
+                span.set_attribute("app.notification.subject", subject)
+                span.set_attribute("app.notification.async", True)
+                span.set_attribute("app.notification.detached_level", ff_level)
 
-        # Create a child span in this thread context
-        with tracer.start_as_current_span(f"dispatch_{channel_name.lower()}") as span:
-            span.set_attribute("app.notification.channel", channel_name)
-            span.set_attribute("app.notification.subject", subject)
-            span.set_attribute("app.notification.async", True)
+                delay_min, delay_max = DETACHED_OUTLIVE_SECONDS.get(ff_level, (0.85, 1.15))
+                delay = random.uniform(delay_min, delay_max)
+                with detached_channel_lock:
+                    time.sleep(delay * 0.35)
+                time.sleep(delay * 0.65)
 
-            # Simulate dispatch work
-            delay_min, delay_max = CHANNEL_DELAYS.get(channel_name, (0.2, 0.5))
-            delay = random.uniform(delay_min, delay_max)
-            time.sleep(delay)
-
-            # Simulate random failures (20% chance)
-            if random.random() < 0.2:
-                error_msg = f"Simulated {channel_name} dispatch failure (async)"
-                span.set_status(Status(StatusCode.ERROR, error_msg))
-                span.set_attribute("app.notification.delivery", "failed")
-                notification_statuses[notification_id]["channels"][channel_name] = {
-                    "status": "failed",
-                    "error_message": error_msg
-                }
-                logger.error(f"[ASYNC] Notification {notification_id} {channel_name} dispatch failed: {error_msg}")
-            else:
-                span.set_attribute("app.notification.delivery", "delivered")
-                notification_statuses[notification_id]["channels"][channel_name] = {
-                    "status": "delivered",
-                    "error_message": ""
-                }
-                logger.info(f"[ASYNC] Notification {notification_id} {channel_name} dispatched successfully")
+                failure_prob = {"low": 0.25, "med": 0.45, "high": 0.70}.get(ff_level, 0.35)
+                if random.random() < failure_prob:
+                    error_msg = f"Simulated {channel_name} detached dispatch failure ({ff_level})"
+                    span.record_exception(RuntimeError(error_msg))
+                    span.set_status(Status(StatusCode.ERROR, error_msg))
+                    span.set_attribute("app.notification.delivery", "failed")
+                    notification_statuses[notification_id]["channels"][channel_name] = {
+                        "status": "failed",
+                        "error_message": error_msg
+                    }
+                    logger.error(f"[ASYNC] Notification {notification_id} {channel_name} dispatch failed: {error_msg}")
+                else:
+                    span.set_attribute("app.notification.delivery", "delivered")
+                    notification_statuses[notification_id]["channels"][channel_name] = {
+                        "status": "delivered",
+                        "error_message": ""
+                    }
+                    logger.info(f"[ASYNC] Notification {notification_id} {channel_name} dispatched successfully")
+        finally:
+            context.detach(token)
 
     def GetNotificationStatus(self, request, context):
         """Get the status of a previously sent notification"""
@@ -232,10 +242,21 @@ def must_map_env(key: str):
     return value
 
 
+def get_flag_level(flag_name: str) -> str:
+    client = api.get_client()
+    raw = str(client.get_string_value(flag_name, "")).strip().lower()
+    if raw in ("low", "med", "high"):
+        return raw
+    if raw in ("on", "true", "1"):
+        return "med"
+    if raw in ("off", "false", "0"):
+        return "off"
+    return "med" if client.get_boolean_value(flag_name, False) else "off"
+
+
 def check_feature_flag(flag_name: str):
     """Check if a feature flag is enabled"""
-    client = api.get_client()
-    return client.get_boolean_value(flag_name, False)
+    return get_flag_level(flag_name) != "off"
 
 
 if __name__ == "__main__":

@@ -58,3 +58,4 @@ src/flagd/demo.flagd.json.bak
 k8s/overlays/demo/dynatrace-secret.yaml
 *dynatrace-secret*.yaml
 *dash0-secret*.yaml
+download-images.sh

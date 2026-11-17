@@ -13,6 +13,10 @@ import logging
 
 from openfeature import api
 from openfeature.contrib.provider.flagd import FlagdProvider
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, Status, StatusCode
+
+tracer = trace.get_tracer("llm")
 
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
@@ -55,19 +59,69 @@ def load_product_review_summaries(file_path):
         app.logger.error(f"An unexpected error occurred: {e}")
 
 
+def run_recursive_tool_comb(product_id: str, comb_level: str, masked_polarity: bool = False):
+    comb_counts = {"low": 8, "med": 16, "high": 28}
+    n_steps = comb_counts.get(comb_level, 16)
+    parent = trace.get_current_span()
+    parent.set_attribute("app.llm.recursive_comb_level", comb_level)
+    parent.set_attribute("app.llm.recursive_comb_steps", n_steps)
+    parent.set_attribute("app.llm.polarity_masked", masked_polarity)
+
+    for step_idx in range(n_steps):
+        with tracer.start_as_current_span("llm.tool_retrieve_chunk", kind=SpanKind.CLIENT) as child:
+            child.set_attribute("app.llm.product_id", product_id)
+            child.set_attribute("app.llm.chunk_index", step_idx)
+            time.sleep(0.004)
+            if masked_polarity and step_idx == n_steps - 1:
+                err = RuntimeError(f"LLM recursive tool budget exhausted on chunk {step_idx} for {product_id}")
+                child.record_exception(err)
+                child.set_status(Status(StatusCode.ERROR, str(err)))
+                child.set_attribute("app.polarity.masked_by_caller", True)
+
+
 def generate_response(product_id):
 
     """Generate a response by providing the pre-generated summary for the specified product"""
     product_review_summary = None
 
-    llm_inaccurate_response = check_feature_flag("llmInaccurateResponse")
-    app.logger.info(f"llmInaccurateResponse feature flag: {llm_inaccurate_response}")
-    if llm_inaccurate_response and product_id == "L9ECAV7KIM":
-        app.logger.info(f"Returning an inaccurate response for product_id: {product_id}")
-        product_review_summary = inaccurate_product_review_summaries.get(product_id)
-    else:
-        product_review_summary = product_review_summaries.get(product_id)
+    ood_masked_level = get_flag_level("oodLlmRecursiveMasked")
+    comb_level = get_flag_level("llmRecursiveToolComb")
+    if ood_masked_level != "off":
+        run_recursive_tool_comb(product_id, ood_masked_level, masked_polarity=True)
+    elif comb_level != "off":
+        run_recursive_tool_comb(product_id, comb_level, masked_polarity=False)
 
+    llm_inaccurate_level = get_flag_level("llmInaccurateResponse")
+    llm_inaccurate_response = llm_inaccurate_level != "off"
+    app.logger.info(f"llmInaccurateResponse feature flag: {llm_inaccurate_response}")
+
+    llm_rate_limit_level = get_flag_level("llmRateLimitError")
+    if llm_rate_limit_level != "off":
+        with tracer.start_as_current_span("llm.upstream_quota_guard", kind=SpanKind.CLIENT) as rl_span:
+            err = RuntimeError(f"LLM token rate limit exceeded (level={llm_rate_limit_level}) for {product_id}")
+            rl_span.record_exception(err)
+            rl_span.set_status(Status(StatusCode.ERROR, str(err)))
+            rl_span.set_attribute("app.polarity.masked_by_caller", True)
+
+    if llm_inaccurate_response:
+        with tracer.start_as_current_span("llm.factual_grounding_verify", kind=SpanKind.INTERNAL) as grd_span:
+            err = ValueError(f"Grounding polarity check failed on summary for {product_id} (level={llm_inaccurate_level})")
+            grd_span.record_exception(err)
+            grd_span.set_status(Status(StatusCode.ERROR, str(err)))
+            grd_span.set_attribute("app.polarity.masked_by_caller", True)
+        if product_id == "L9ECAV7KIM" and inaccurate_product_review_summaries:
+            app.logger.info(f"Returning an inaccurate response for product_id: {product_id}")
+            product_review_summary = inaccurate_product_review_summaries.get(product_id)
+        else:
+            product_review_summary = (product_review_summaries or {}).get(
+                product_id, "Fallback cached summary: standard astronomy shop item."
+            )
+    else:
+        product_review_summary = (product_review_summaries or {}).get(
+            product_id, "Verified summary: standard astronomy shop item."
+        )
+
+    trace.get_current_span().set_status(Status(StatusCode.OK))
     app.logger.info(f"product_review_summary is: {product_review_summary}")
 
     return product_review_summary
@@ -204,10 +258,20 @@ def list_models():
         ]
     })
 
-def check_feature_flag(flag_name: str):
-    # Initialize OpenFeature
+def get_flag_level(flag_name: str) -> str:
     client = api.get_client()
-    return client.get_boolean_value(flag_name, False)
+    raw = str(client.get_string_value(flag_name, "")).strip().lower()
+    if raw in ("low", "med", "high"):
+        return raw
+    if raw in ("on", "true", "1"):
+        return "med"
+    if raw in ("off", "false", "0"):
+        return "off"
+    return "med" if client.get_boolean_value(flag_name, False) else "off"
+
+
+def check_feature_flag(flag_name: str):
+    return get_flag_level(flag_name) != "off"
 
 if __name__ == '__main__':
 
